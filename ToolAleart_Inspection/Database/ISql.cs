@@ -41,7 +41,7 @@ namespace ToolAleart_Inspection.Database
 
             COMMIT;";
 
-        // PC → master mới nhất → PO mới nhất (OEPDT, giống QAToolcheckCamera) của máy → trạng thái crack của đúng máy + PO đó
+        // PC → master mới nhất → PO mới nhất (OEPDT, giống QAToolcheckCamera) của máy → kết quả crack mới nhất của PO đó (máy nào ghi cũng được)
         private const string queryCrackStatus = @"
             SELECT  cm.pc_name,
                     cm.process_name,
@@ -65,8 +65,7 @@ namespace ToolAleart_Inspection.Database
             OUTER APPLY (
                     SELECT TOP 1 c.isCrack, c.DateCreated
                     FROM KVH.dbo.CheckCrackPr c
-                    WHERE c.CodeMachine = cm.process_name
-                      AND c.Po = ins.SRGNO
+                    WHERE c.Po = ins.SRGNO   -- theo PO: máy check crack (vd UPSETTER-2) ghi kết quả, máy sau chỉ đọc
                     ORDER BY c.DateCreated DESC, c.ID DESC
                     ) cr;";
 
