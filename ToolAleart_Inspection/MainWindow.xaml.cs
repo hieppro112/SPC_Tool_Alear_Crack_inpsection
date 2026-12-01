@@ -31,6 +31,11 @@ namespace ToolAleart_Inspection
         // Tên tiến trình cần tắt: cột "Name" trong Task Manager > Details, BỎ đuôi ".exe"
         private const string BlockedProcessName = "WorkSupportSystem";
 
+        // Chỉ kiểm tra PO có các ProcessID này (DRW2_T_WORK_SOLO) và WORKENDDT mới nhất của chúng
+        // >= mốc dưới (tức sau hết ngày 30/11/2026). Trước mốc → chưa dùng tool, bỏ qua.
+        private static readonly string[] CrackProcessIds = { "K99034", "K99035", "K99037" };
+        private static readonly DateTime WorkEndCutoff = new(2026, 12, 1);
+
         // Mã máy: tham số dòng lệnh thứ nhất (vd: ToolAleart_Inspection.exe F2MNPC250023),
         // không truyền thì lấy tên máy tính hiện tại (giống QAToolcheckCamera)
         private readonly string _pcName;
@@ -49,7 +54,7 @@ namespace ToolAleart_Inspection
             _pcName = (args.Length > 1 && !string.IsNullOrWhiteSpace(args[1])
                         ? args[1]
                         : Dns.GetHostName()).Trim().ToUpperInvariant();
-            //_pcName = "F2-TABLET115";
+            //_pcName = "F2Tab22040014";
             txtPc.Text = _pcName;
 
             _blinkTimer = new DispatcherTimer { Interval = BlinkInterval };
@@ -84,15 +89,25 @@ namespace ToolAleart_Inspection
             {
                 //kiem tra PO hiện tại của máy, có bị crack hay chưa
                 CrackStatus? status = await ISql.GetCrackStatusAsync(_pcName, ct);
-                if(await ISql.CheckprocessCrack(status?.Po ?? string.Empty, ct))
+                string po = status?.Po ?? string.Empty;
+                AppLog.Info($"PC={_pcName} | Máy={status?.ProcessName ?? "(không có trong F2_Camera_Master)"} | PO='{po}' | OEPDT={status?.InspectionDate:yyyy-MM-dd HH:mm:ss} | isCrack={status?.IsCrack?.ToString() ?? "NULL"} (lúc {status?.CrackCheckedAt:yyyy-MM-dd HH:mm:ss})");
+
+                // 1) PO có công đoạn %Crack% → 2) có mã K + WORKENDDT sau 30/11 → 3) xét isCrack
+                bool hasCrackStep = await ISql.CheckprocessCrack(po, ct);
+                if (!hasCrackStep)
                 {
-                    ApplyStatus(status);
-                    txtError.Text = string.Empty;
+                    AppLog.Info($"  → Bỏ qua: PO '{po}' không có công đoạn %Crack% trong DTL1");
+                    CloseAlert();
                 }
-                else
+                else if (!await IsAfterToolStartAsync(po, ct))
                 {
                     CloseAlert();
                 }
+                else
+                {
+                    ApplyStatus(status);
+                }
+                txtError.Text = string.Empty;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -101,10 +116,27 @@ namespace ToolAleart_Inspection
             catch (Exception ex)
             {
                 // Lỗi mạng/SQL: không chặn, lần sau thử lại
+                AppLog.Error($"PC={_pcName}: lỗi khi kiểm tra", ex);
                 txtError.Text = "Lỗi kết nối: " + ex.Message;
             }
 
             txtUpdated.Text = "Cập nhật lúc: " + DateTime.Now.ToString("HH:mm:ss dd/MM/yyyy");
+        }
+
+        /// <summary>
+        /// true nếu PO có ProcessID K99034/K99035/K99037 VÀ WORKENDDT mới nhất của chúng >= WorkEndCutoff.
+        /// Không có mã K, hoặc WORKENDDT trước mốc / NULL → false (bỏ qua PO).
+        /// </summary>
+        private static async Task<bool> IsAfterToolStartAsync(string po, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(po))
+                return false;
+
+            var (hasProcess, lastEnd) = await ISql.GetLastWorkEndAsync(po, CrackProcessIds, ct);
+            bool check = hasProcess && lastEnd != null && lastEnd.Value >= WorkEndCutoff;
+            string detail = $"có mã K={hasProcess}, WORKENDDT mới nhất={lastEnd?.ToString("yyyy-MM-dd HH:mm:ss") ?? "NULL"}, mốc={WorkEndCutoff:yyyy-MM-dd}";
+            AppLog.Info(check ? $"  → Qua bước lọc ngày: {detail}" : $"  → Bỏ qua: {detail}");
+            return check;
         }
 
         private void ApplyStatus(CrackStatus? s)
@@ -117,12 +149,14 @@ namespace ToolAleart_Inspection
             if (!blocked)
             {
                 // PO đã OK → đóng cảnh báo (nếu đang hiện)
+                AppLog.Info($"  → OK: PO '{s?.Po}' isCrack=0, không cảnh báo");
                 CloseAlert();
                 return;
             }
 
             // Tắt WorkSupportSystem ngay khi phát hiện (mỗi lần check mà PO còn bị chặn)
-            KillBlockedProcess();
+            int killed = KillBlockedProcess();
+            AppLog.Info($"  → CẢNH BÁO: PO '{s!.Po}' isCrack={s.IsCrack?.ToString() ?? "NULL"}, đã tắt {killed} tiến trình {BlockedProcessName}, cửa sổ đang hiện={_alertShowing}");
 
             string reason = s!.IsCrack == true
                 ? "Video ≤ 30s (crack)"

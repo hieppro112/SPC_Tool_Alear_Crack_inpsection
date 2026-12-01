@@ -80,6 +80,44 @@ namespace ToolAleart_Inspection.Database
                           THEN 1 ELSE 0
                      END AS BIT) AS HasCrackCheck;";
 
+        /// <summary>
+        /// Lấy WORKENDDT mới nhất (MAX) của PO trong DRW2.dbo.DRW2_T_WORK_SOLO, chỉ tính các dòng có PROCESSID thuộc danh sách.
+        /// HasProcess = false nếu PO không có dòng nào của các ProcessID đó.
+        /// </summary>
+        public static async Task<(bool HasProcess, DateTime? LastEnd)> GetLastWorkEndAsync(
+            string po, IReadOnlyList<string> processIds, CancellationToken ct = default)
+        {
+            if (processIds.Count == 0)
+                return (false, null);
+
+            using var conn = new SqlConnection(connectionString);
+            await conn.OpenAsync(ct);
+
+            // IN (@p0, @p1, ...) — chỉ sinh tên tham số, giá trị vẫn truyền qua Parameters
+            string inList = string.Join(", ", processIds.Select((_, i) => "@p" + i));
+            string sql = $@"
+                SELECT COUNT(*) AS Cnt, MAX(WORKENDDT) AS LastEnd
+                FROM DRW2.dbo.DRW2_T_WORK_SOLO
+                WHERE POREQNO = @po
+                  AND PROCESSID IN ({inList});";
+
+            // Bảng SOLO lớn, truy vấn mất ~7s → để timeout rộng hơn các truy vấn khác
+            using var cmd = new SqlCommand(sql, conn) { CommandTimeout = 30 };
+            cmd.Parameters.Add("@po", SqlDbType.VarChar, 100).Value = po;
+            for (int i = 0; i < processIds.Count; i++)
+                cmd.Parameters.Add("@p" + i, SqlDbType.VarChar, 50).Value = processIds[i];
+
+            using var reader = await cmd.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct))
+                return (false, null);
+
+            int count = Convert.ToInt32(reader["Cnt"]);
+            object raw = reader["LastEnd"];
+            DateTime? lastEnd = ToDateTime(raw);
+            AppLog.Info($"  SOLO: PO='{po}' số dòng mã K={count}, MAX(WORKENDDT) gốc='{raw}' (kiểu {raw.GetType().Name}) → {lastEnd?.ToString("yyyy-MM-dd HH:mm:ss") ?? "không đọc được"}");
+            return (count > 0, lastEnd);
+        }
+
 
         /// <summary>
         /// Kiểm tra PO hiện tại có công đoạn crack không .
@@ -97,7 +135,9 @@ namespace ToolAleart_Inspection.Database
             if (!await reader.ReadAsync(ct))
                 return false;
 
-            return reader["HasCrackCheck"] == DBNull.Value ? false : ToBool(reader["HasCrackCheck"]);
+            bool has = reader["HasCrackCheck"] == DBNull.Value ? false : ToBool(reader["HasCrackCheck"]);
+            AppLog.Info($"  DTL1: AUFNR='{po}' có công đoạn %Crack% = {has}");
+            return has;
         }
 
         /// <summary>
@@ -185,6 +225,7 @@ namespace ToolAleart_Inspection.Database
         private static DateTime? ToDateTime(object value) => value switch
         {
             DateTime d => d,
+            DateTimeOffset o => o.LocalDateTime,
             string s when DateTime.TryParse(s, out var p) => p,
             _ => null
         };
